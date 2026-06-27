@@ -1,6 +1,9 @@
 from flask import Flask, redirect, request, session, jsonify
-import requests, base64, time, json, logging, traceback
+import requests, base64, time, json, logging, traceback, os
 import config
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.interval import IntervalTrigger
+import atexit
 
 # ─────────────────────────────────────────────
 # #31 — API CALL LOGGER
@@ -247,6 +250,59 @@ def render_page(title, body, active=""):
 
 
 # ─────────────────────────────────────────────
+# #4 — PERSISTENT TOKEN STORE
+# Tokens are saved to tokens.json so they survive
+# server restarts without requiring re-auth.
+# ─────────────────────────────────────────────
+
+TOKEN_FILE = os.path.join(os.path.dirname(__file__), "tokens.json")
+
+def _load_tokens():
+    """Load persisted tokens from disk into the Flask session."""
+    try:
+        with open(TOKEN_FILE, "r") as f:
+            data = json.load(f)
+        session["access_token"]  = data.get("access_token")
+        session["refresh_token"] = data.get("refresh_token")
+        session["realm_id"]      = data.get("realm_id")
+        session["token_expiry"]  = data.get("token_expiry", 0)
+        api_logger.info("Tokens loaded from tokens.json")
+    except FileNotFoundError:
+        pass  # First run — nothing to load
+    except Exception as e:
+        api_logger.warning(f"Could not load tokens.json: {e}")
+
+def _save_tokens(access_token, refresh_token, realm_id, token_expiry):
+    """Persist tokens to disk and mirror into the Flask session."""
+    data = {
+        "access_token":  access_token,
+        "refresh_token": refresh_token,
+        "realm_id":      realm_id,
+        "token_expiry":  token_expiry,
+        "saved_at":      time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    try:
+        with open(TOKEN_FILE, "w") as f:
+            json.dump(data, f, indent=2)
+        api_logger.info("Tokens saved to tokens.json")
+    except Exception as e:
+        api_logger.error(f"Could not write tokens.json: {e}")
+    # Also keep session in sync
+    session["access_token"]  = access_token
+    session["refresh_token"] = refresh_token
+    session["realm_id"]      = realm_id
+    session["token_expiry"]  = token_expiry
+
+def _delete_tokens():
+    """Remove persisted token file on disconnect."""
+    try:
+        os.remove(TOKEN_FILE)
+        api_logger.info("tokens.json deleted on disconnect")
+    except FileNotFoundError:
+        pass
+
+
+# ─────────────────────────────────────────────
 # TOKEN HELPERS
 # ─────────────────────────────────────────────
 
@@ -254,25 +310,99 @@ def get_auth_header():
     creds = f"{config.CLIENT_ID}:{config.CLIENT_SECRET}"
     return "Basic " + base64.b64encode(creds.encode()).decode()
 
-def refresh_access_token():
+def refresh_access_token(from_scheduler=False):
+    """
+    Exchange the current refresh token for a new access + refresh token pair.
+    When called from_scheduler=True, reads/writes tokens.json directly
+    (no Flask session available in background threads).
+    """
+    # Determine which refresh token to use
+    if from_scheduler:
+        try:
+            with open(TOKEN_FILE, "r") as f:
+                stored = json.load(f)
+            refresh_tok = stored.get("refresh_token")
+            realm_id    = stored.get("realm_id")
+        except Exception as e:
+            api_logger.error(f"[Scheduler] Could not read tokens.json for refresh: {e}")
+            return False
+    else:
+        refresh_tok = session.get("refresh_token")
+        realm_id    = session.get("realm_id")
+
+    if not refresh_tok:
+        api_logger.warning("refresh_access_token called with no refresh token available.")
+        return False
+
     resp = requests.post(config.TOKEN_URL, headers={
         "Authorization": get_auth_header(),
         "Content-Type": "application/x-www-form-urlencoded",
         "Accept": "application/json"
-    }, data={"grant_type": "refresh_token", "refresh_token": session.get("refresh_token")})
+    }, data={"grant_type": "refresh_token", "refresh_token": refresh_tok})
+
     tokens = resp.json()
     if "access_token" in tokens:
-        session["access_token"]  = tokens["access_token"]
-        session["refresh_token"] = tokens["refresh_token"]
-        session["token_expiry"]  = time.time() + tokens.get("expires_in", 3600)
+        expiry = time.time() + tokens.get("expires_in", 3600)
+        if from_scheduler:
+            # Write directly to disk — no session in background threads
+            _save_tokens(
+                tokens["access_token"],
+                tokens["refresh_token"],
+                realm_id,
+                expiry,
+            )
+            api_logger.info("[Scheduler] Tokens refreshed and saved to tokens.json")
+        else:
+            _save_tokens(
+                tokens["access_token"],
+                tokens["refresh_token"],
+                realm_id,
+                expiry,
+            )
         return True
+
+    api_logger.error(f"Token refresh failed: {tokens}")
     return False
 
 def get_valid_token():
+    # If session is empty, try loading from disk first (handles server restart)
+    if not session.get("access_token"):
+        _load_tokens()
     if time.time() > session.get("token_expiry", 0) - 60:
         if not refresh_access_token():
             return None
     return session.get("access_token")
+
+
+# ─────────────────────────────────────────────
+# #7 — BACKGROUND SCHEDULER (APScheduler)
+# Proactively refreshes tokens every 89 days so
+# the 100-day QB refresh-token expiry is never hit.
+# ─────────────────────────────────────────────
+
+def _scheduled_token_refresh():
+    """Called by APScheduler. Refreshes tokens if a token file exists."""
+    if not os.path.exists(TOKEN_FILE):
+        api_logger.info("[Scheduler] No tokens.json found — skipping scheduled refresh.")
+        return
+    api_logger.info("[Scheduler] Running scheduled 89-day token refresh...")
+    ok = refresh_access_token(from_scheduler=True)
+    if ok:
+        api_logger.info("[Scheduler] Scheduled token refresh succeeded.")
+    else:
+        api_logger.error("[Scheduler] Scheduled token refresh FAILED — manual re-auth may be required.")
+
+_scheduler = BackgroundScheduler(daemon=True)
+_scheduler.add_job(
+    func=_scheduled_token_refresh,
+    trigger=IntervalTrigger(days=89),   # QB refresh tokens expire after 100 days
+    id="qb_token_refresh",
+    name="QuickBooks 89-day token refresh",
+    replace_existing=True,
+    next_run_time=None,   # don't fire immediately on startup
+)
+_scheduler.start()
+atexit.register(lambda: _scheduler.shutdown(wait=False))
 
 def _headers():
     return {"Authorization": f"Bearer {get_valid_token()}", "Accept": "application/json",
@@ -428,10 +558,8 @@ def callback():
     }, data={"grant_type": "authorization_code", "code": code, "redirect_uri": config.REDIRECT_URI})
     tokens = resp.json()
     if "access_token" not in tokens: return error_html("Token Error", str(tokens))
-    session["access_token"]  = tokens["access_token"]
-    session["refresh_token"] = tokens["refresh_token"]
-    session["realm_id"]      = realm_id
-    session["token_expiry"]  = time.time() + tokens.get("expires_in", 3600)
+    expiry = time.time() + tokens.get("expires_in", 3600)
+    _save_tokens(tokens["access_token"], tokens["refresh_token"], realm_id, expiry)
     return redirect("/")
 
 @app.route("/refresh")
@@ -442,7 +570,9 @@ def force_refresh():
 
 @app.route("/disconnect")
 def disconnect():
-    session.clear(); return redirect("/")
+    _delete_tokens()
+    session.clear()
+    return redirect("/")
 
 
 # ─────────────────────────────────────────────
